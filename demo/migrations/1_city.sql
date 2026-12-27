@@ -1,0 +1,1 @@
+ALTER TABLE customers ALTER city SET NOT NULL;

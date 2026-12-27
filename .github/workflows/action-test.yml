@@ -1,0 +1,15 @@
+name: action test
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  migproof:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./
+        with:
+          migrations: demo/migrations
+          base: demo/schema.sql
+          stats: demo/stats.json
