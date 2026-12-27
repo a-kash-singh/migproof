@@ -1,0 +1,18 @@
+[project]
+name = "migproof"
+version = "0.1.0"
+description = "Run a PostgreSQL migration against hostile, production-sized data before you merge it"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["psycopg[binary]>=3.1"]
+
+[project.scripts]
+migproof = "migproof:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["migproof"]

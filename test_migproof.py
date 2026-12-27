@@ -1,0 +1,165 @@
+"""Run: python test_migproof.py   (uses docker, or MIGPROOF_TEST_SERVER=<throwaway superuser URL>)"""
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+import migproof as mp
+
+BASE = """
+CREATE TYPE mood AS ENUM ('ok', 'bad');
+CREATE TABLE customers (id bigserial PRIMARY KEY, email varchar(120) NOT NULL UNIQUE, name text, city text,
+  score bigint NOT NULL DEFAULT 0, mood mood NOT NULL DEFAULT 'ok', parent_id bigint REFERENCES customers (id));
+CREATE TABLE invoices (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, customer_id bigint NOT NULL REFERENCES customers (id),
+  tax_rate numeric(8,6), status text NOT NULL CHECK (status IN ('open', 'paid')), amount int NOT NULL CHECK (amount BETWEEN 5 AND 900),
+  doubled int GENERATED ALWAYS AS (amount * 2) STORED, created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE lines (invoice_id bigint REFERENCES invoices (id), pos int, note text, PRIMARY KEY (invoice_id, pos));
+CREATE TABLE plans (project bigint NOT NULL REFERENCES customers (id), id int, PRIMARY KEY (project, id));
+CREATE TABLE tasks (id int, project bigint NOT NULL REFERENCES customers (id), plan_id int NOT NULL, PRIMARY KEY (project, id),
+  FOREIGN KEY (project, plan_id) REFERENCES plans (project, id));
+CREATE INDEX customers_city ON customers (city);
+CREATE UNIQUE INDEX customers_name ON customers (lower(name));
+CREATE FUNCTION add(a int, b int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN a > 0 THEN a + b ELSE b END; END;
+"""
+QUERIES = "SELECT city, score FROM customers WHERE id = $1; SELECT id FROM customers WHERE city = $1;"
+STATS = {"public.invoices": {"rows": 14_300_000, "columns": {}}, "public.customers": {"rows": 50_000, "columns": {}}}
+SAFE = "SET lock_timeout = '5s';\n"
+
+# name, migration, expected finding codes, words that must appear
+CASES = [
+    ("adds a nullable column", SAFE + "ALTER TABLE invoices ADD COLUMN memo text;", set(), []),
+    ("creates a table", "CREATE TABLE fresh (id int);\nALTER TABLE fresh ADD COLUMN x int;", set(), []),
+    ("index concurrently", "CREATE INDEX CONCURRENTLY ON invoices (created_at);", set(), []),
+    ("no lock timeout", "ALTER TABLE invoices ADD COLUMN memo text;", {"no-lock-timeout"}, ["public.invoices"]),
+    ("own transaction", "BEGIN;\nALTER TABLE invoices ADD COLUMN memo text;\nCOMMIT;\nVACUUM lines;", {"no-lock-timeout"}, ["public.invoices"]),
+    ("deferred foreign key", "CREATE TABLE a (id int PRIMARY KEY);\nCREATE TABLE b (a int REFERENCES a DEFERRABLE INITIALLY DEFERRED);\n"
+     "INSERT INTO b VALUES (1);", {"fails"}, ["violates foreign key"]),
+    ("not null on a nullable column", SAFE + "ALTER TABLE customers ALTER city SET NOT NULL;", {"fails-on-data"}, ["null values"]),
+    ("unique on duplicates", SAFE + "CREATE UNIQUE INDEX u ON customers (city);", {"fails-on-data"}, ["could not create unique"]),
+    ("bigint to int", SAFE + "ALTER TABLE customers ALTER score TYPE int;", {"fails-on-data"}, ["out of range"]),
+    ("shorter varchar", SAFE + "ALTER TABLE customers ALTER city TYPE varchar(20);", {"fails-on-data"}, ["too long"]),
+    ("deferred until commit", SAFE + "ALTER TABLE customers ADD CONSTRAINT d UNIQUE (city) DEFERRABLE INITIALLY DEFERRED;",
+     {"fails-on-data"}, ["could not create unique"]),
+    ("type change rewrites and rounds", SAFE + "ALTER TABLE invoices ALTER tax_rate TYPE numeric(7,4);", {"blocks", "data-loss"},
+     ["reads and writes blocked", "14,300,000 rows", "rewrites", "numeric(8,6) becomes numeric(7,4)"]),
+    ("rounding overflows", SAFE + "ALTER TABLE invoices ALTER tax_rate TYPE numeric(6,4);", {"fails-on-data"}, ["numeric field overflow"]),
+    ("widening keeps data", SAFE + "ALTER TABLE customers ALTER email TYPE varchar(200);", set(), []),
+    ("lock is held to the end", SAFE + "ALTER TABLE invoices ADD COLUMN memo text;\nUPDATE invoices SET memo = status;", {"blocks"},
+     ["Slowest: UPDATE invoices"]),
+    ("plain index blocks writes", SAFE + "CREATE INDEX ON invoices (created_at);", {"blocks"}, [": writes blocked"]),
+    ("drops a column in use", SAFE + "ALTER TABLE customers DROP COLUMN score;", {"data-loss", "breaks-query"}, ["customers.score is gone"]),
+    ("acknowledged drop", "-- migproof: allow data-loss\n" + SAFE + "ALTER TABLE customers DROP COLUMN mood;", set(), []),
+    ("renames", SAFE + "ALTER TABLE lines RENAME TO rows;\nALTER TABLE rows RENAME note TO text;", {"rename"}, ["public.lines is now public.rows", "note is now text"]),
+    ("re-adds valid keys", SAFE + "ALTER TABLE tasks ADD FOREIGN KEY (project, plan_id) REFERENCES plans (project, id), ADD FOREIGN KEY (project) REFERENCES customers (id);\n"
+     "ALTER TABLE lines ADD FOREIGN KEY (invoice_id) REFERENCES invoices (id);", {"blocks"}, [": writes blocked"]),
+    ("deletes rows", "DELETE FROM lines WHERE pos IS NOT NULL;", {"data-loss"}, ["public.lines lost"]),
+    ("lost index", SAFE + "DROP INDEX customers_city;", {"slower-query"}, ["public.customers"]),
+    ("collation change disables an index", SAFE + "DROP INDEX customers_city;\nCREATE INDEX ON customers (city COLLATE \"C\");",
+     {"slower-query"}, ["public.customers"]),
+    ("concurrently inside a transaction", SAFE + "CREATE INDEX CONCURRENTLY ON lines (note);", {"fails"}, ["cannot run inside a transaction"]),
+    ("syntax error", "ALTER TABEL x;", {"fails"}, ["syntax error"]),
+    ("good down", "-- migrate:up\n" + SAFE + "ALTER TABLE invoices ADD COLUMN memo text;\n-- migrate:down\nALTER TABLE invoices DROP COLUMN memo;", set(), []),
+    ("incomplete down", "-- +goose Up\nCREATE TYPE t AS ENUM ('a');\nCREATE TABLE z (t t);\n-- +goose Down\nDROP TABLE z;", {"rollback"}, ["extra enum"]),
+    ("broken down", "-- +goose Up\nCREATE TABLE z (id int);\n-- +goose Down\nDROP TABLE zz;", {"rollback"}, ["does not exist"]),
+]
+
+
+def test_split():
+    sql = """\\restrict abc
+    -- a; comment
+    SELECT 'a;b', "c;d", E'it\\'s; ok', 'x''; y'; /* x; /* y; */ z; */
+    DO $$ BEGIN PERFORM 1; END $$; SELECT $1; CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $body$ BEGIN RETURN 1; END; $body$;
+    CREATE FUNCTION g() RETURNS int BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; SELECT 2; END; BEGIN; COMMIT;
+    SELECT a$b FROM t;
+    -- only a comment;
+    """
+    parts = mp.split_sql(sql)
+    assert len(parts) == 8, parts
+    assert parts[3].endswith("$body$") and parts[4].endswith("END") and parts[7] == "SELECT a$b FROM t"
+
+
+def test_layouts(tmp):
+    d = Path(tmp) / "layouts"
+    for name, text in {"2_b.up.sql": "SELECT 2; SELECT 3;", "2_b.down.sql": "SELECT -2;", "10_c.sql": "SELECT 10;",
+                       "20260101_init/migration.sql": "SELECT 20;"}.items():
+        (d / name).parent.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(text)
+    found = [mp.parse_migration(f) for f in mp.migration_files(d)]
+    assert [m.name for m in found] == ["2_b.up.sql", "10_c.sql", "20260101_init/migration.sql"]
+    assert found[0].down == ["SELECT -2"] and found[0].in_tx and not found[1].in_tx
+
+
+def test_order(tmp):
+    git = lambda *a: subprocess.run(["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
+    d = Path(tmp) / "db"
+    d.mkdir()
+    git("init", "-q", "-b", "main")
+    for n in ("2_b.sql", "10_c.sql"):
+        (d / n).write_text("SELECT 1;")
+    git("add", "."), git("commit", "-qm", "x")
+    for n in ("3_late.sql", "10_same.sql", "11_fine.sql"):
+        (d / n).write_text("SELECT 1;")
+    assert {f.file for f in mp.order_problems(d, "main")} == {"3_late.sql", "10_same.sql"}
+
+
+def test_check(dsn, tmp):
+    base = Path(tmp) / "1_base.sql"
+    base.write_text(BASE)
+    failed = 0
+    for i, (name, migration, codes, words) in enumerate(CASES):
+        f = Path(tmp) / f"{i}.sql"
+        f.write_text(migration)
+        findings, notes = mp.check(dsn, [base], [f], STATS, 20_000, 100, mp.split_sql(QUERIES))
+        got, text = {x.code for x in findings}, " ".join(x.message for x in findings)
+        ok = got == codes and all(w in text for w in words) and not notes
+        failed += not ok
+        print("ok  " if ok else "FAIL", name, "" if ok else f"\n     got {got}, want {codes} {words}\n     {text}\n     {notes}")
+    assert not failed, f"{failed} cases failed"
+
+
+def test_stats_make_data_realistic(dsn, tmp):
+    base, new = Path(tmp) / "b.sql", Path(tmp) / "n.sql"
+    base.write_text(BASE)
+    new.write_text(SAFE + "ALTER TABLE customers ALTER city SET NOT NULL;")
+    stats = {"public.customers": {"rows": 500, "columns": {"city": {"null_frac": 0, "n_distinct": 5}}}}
+    assert mp.check(dsn, [base], [new], stats)[0] == []
+
+
+def test_live(dsn, tmp):
+    """stats and drift read a live database without changing it."""
+    base = Path(tmp) / "base.sql"
+    base.write_text(BASE)
+    with mp.Databases(dsn) as dbs:
+        name = dbs.create("live")
+        mp.build_baseline(dsn, name, [base])
+        with mp.connect(dsn, name) as c:
+            mp.seed(c, 1000, {})
+        url = mp.psycopg.conninfo.make_conninfo(dsn, dbname=name)
+        stats = mp.collect_stats(url)
+        assert stats["public.customers"]["rows"] == 1000 and stats["public.customers"]["columns"]["email"]["n_distinct"] == -1
+        args = ["drift", url, "--base", str(base), "--server", dsn]
+        assert mp.main(args) == 0
+        with mp.connect(dsn, name) as c:
+            c.execute("ALTER TABLE customers ALTER city SET DEFAULT 'x'; DROP INDEX customers_name")
+        assert mp.main(args) == 1
+
+
+def test_leaves_nothing_behind(dsn):
+    with mp.connect(dsn) as c:
+        assert c.execute("SELECT count(*) FROM pg_database WHERE datname LIKE 'migproof%'").fetchone()[0] == 0
+
+
+if __name__ == "__main__":
+    test_split()
+    with tempfile.TemporaryDirectory() as t:
+        test_order(t)
+        test_layouts(t)
+    with mp.server(os.environ.get("MIGPROOF_TEST_IMAGE", "postgres:17"), os.environ.get("MIGPROOF_TEST_SERVER")) as dsn, tempfile.TemporaryDirectory() as t:
+        test_check(dsn, t)
+        test_stats_make_data_realistic(dsn, t)
+        test_live(dsn, t)
+        test_leaves_nothing_behind(dsn)
+        json.loads(mp.report([mp.Finding("error", "x", "f", "a|b\nc")], ["n"], "json"))
+        assert "a\\|b<br>c" in mp.report([mp.Finding("error", "x", "f", "a|b\nc")], [], "markdown")
+    print("all tests passed")
