@@ -8,6 +8,8 @@ CI usually runs migrations on an empty database, so it only proves that the SQL 
 throwaway database with the worst rows your schema allows (NULLs, duplicates, largest values, full-width
 strings), runs the migration for real, and reports what went wrong.
 
+![migproof finds a table lock and rounded values in a short migration](https://a-kash-singh.github.io/migproof/demo.gif)
+
 ```
 $ migproof stats "$PRODUCTION_URL" > stats.json        # row counts only, no values
 $ migproof check migrations/0042_tax.sql --base migrations/ --stats stats.json --queries app.sql
