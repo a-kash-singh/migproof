@@ -2,6 +2,8 @@
 
 Run a PostgreSQL migration against hostile, production-sized data before you merge it.
 
+[See six example migrations with real output](https://a-kash-singh.github.io/migproof/)
+
 CI usually runs migrations on an empty database, so it only proves that the SQL parses. migproof fills a
 throwaway database with the worst rows your schema allows (NULLs, duplicates, largest values, full-width
 strings), runs the migration for real, and reports what went wrong.
@@ -97,4 +99,5 @@ your production version. Tested on PostgreSQL 15, 16 and 17.
 
 ## Development
 
-`python test_migproof.py` runs everything. Set `MIGPROOF_TEST_IMAGE` to test another PostgreSQL version.
+`python test_migproof.py` runs everything. Set `MIGPROOF_TEST_IMAGE` to test another PostgreSQL version. `python docs/build_demo.py`
+reruns the examples of the demo page.
