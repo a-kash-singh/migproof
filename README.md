@@ -24,6 +24,7 @@ for a pull request comment, `--format json` is for other tools and coding agents
 | `fails` | the migration does not run at all |
 | `fails-on-data` | it passes on an empty database and fails on rows the schema allows |
 | `blocks` | a table is locked longer than `--max-block-ms`, counted until the transaction ends |
+| `orphan-rows` | a warning: a new foreign key fails if the table holds rows without a parent, with a query to check production |
 | `data-loss` | rows, columns or tables disappear, or values are rounded or cut |
 | `rollback` | the down migration fails, or up then down leaves a different schema |
 | `breaks-query` | a query from `--queries` stops working, as it would for old code during a deploy |
@@ -59,6 +60,8 @@ your production version. Tested on PostgreSQL 15, 16 and 17.
   Your production hardware, wide rows and concurrent traffic will differ.
 - `fails-on-data` means the schema allows such rows, not that you have them. With `--stats`, columns that have no
   NULLs or no duplicates in production are generated that way too.
+- `orphan-rows` only appears when the generated values happen to have no parent. Always check production before adding a
+  foreign key to a column that had none.
 - Column types from extensions are filled with NULL, or the table is tested empty and a note says so.
 - Drift and rollback checks do not compare grants, comments or owners.
 - Migrations written in code (Alembic, Rails) must be rendered to SQL first, for example `alembic upgrade --sql`.

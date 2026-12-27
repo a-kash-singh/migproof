@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import migproof as mp
@@ -18,12 +19,16 @@ CREATE TABLE lines (invoice_id bigint REFERENCES invoices (id), pos int, note te
 CREATE TABLE plans (project bigint NOT NULL REFERENCES customers (id), id int, PRIMARY KEY (project, id));
 CREATE TABLE tasks (id int, project bigint NOT NULL REFERENCES customers (id), plan_id int NOT NULL, PRIMARY KEY (project, id),
   FOREIGN KEY (project, plan_id) REFERENCES plans (project, id));
+CREATE TABLE visits (id int PRIMARY KEY, customer bigint NOT NULL, project bigint NOT NULL, plan_id int NOT NULL);
+CREATE TABLE regions (id bigint PRIMARY KEY);
+CREATE TABLE settings (region bigint PRIMARY KEY, theme text);
 CREATE INDEX customers_city ON customers (city);
 CREATE UNIQUE INDEX customers_name ON customers (lower(name));
 CREATE FUNCTION add(a int, b int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN a > 0 THEN a + b ELSE b END; END;
 """
 QUERIES = "SELECT city, score FROM customers WHERE id = $1; SELECT id FROM customers WHERE city = $1;"
-STATS = {"public.invoices": {"rows": 14_300_000, "columns": {}}, "public.customers": {"rows": 50_000, "columns": {}}}
+STATS = {"public.invoices": {"rows": 14_300_000, "columns": {}}, "public.customers": {"rows": 50_000, "columns": {}},
+         "public.regions": {"rows": 100, "columns": {}}}
 SAFE = "SET lock_timeout = '5s';\n"
 
 # name, migration, expected finding codes, words that must appear
@@ -53,6 +58,24 @@ CASES = [
     ("renames", SAFE + "ALTER TABLE lines RENAME TO rows;\nALTER TABLE rows RENAME note TO text;", {"rename"}, ["public.lines is now public.rows", "note is now text"]),
     ("re-adds valid keys", SAFE + "ALTER TABLE tasks ADD FOREIGN KEY (project, plan_id) REFERENCES plans (project, id), ADD FOREIGN KEY (project) REFERENCES customers (id);\n"
      "ALTER TABLE lines ADD FOREIGN KEY (invoice_id) REFERENCES invoices (id);", {"blocks"}, [": writes blocked"]),
+    ("key on a column that had none", SAFE + "ALTER TABLE visits RENAME customer TO owner;\nALTER TABLE visits ADD CONSTRAINT o FOREIGN KEY (owner) REFERENCES customers (id);",
+     {"orphan-rows", "rename"}, ['FROM public.visits c WHERE c."customer" IS NOT NULL', "must return 0"]),
+    ("two keys, one validated later", SAFE + "ALTER TABLE visits ADD FOREIGN KEY (customer) REFERENCES customers (id);\n"
+     "ALTER TABLE visits ADD CONSTRAINT p FOREIGN KEY (project, plan_id) REFERENCES plans (project, id) NOT VALID;\nALTER TABLE visits VALIDATE CONSTRAINT p;",
+     {"orphan-rows"}, ["to public.customers", "to public.plans"]),
+    ("key on a unique column", SAFE + "ALTER TABLE settings ADD FOREIGN KEY (region) REFERENCES regions (id);", {"orphan-rows"}, ["to public.regions"]),
+    ("later problems are still found", SAFE + "ALTER TABLE visits ADD FOREIGN KEY (customer) REFERENCES customers (id);\n"
+     "ALTER TABLE customers DROP COLUMN mood;\nALTER TABLE invoices ALTER tax_rate TYPE numeric(7,4);", {"orphan-rows", "data-loss", "blocks"}, ["customers.mood is gone"]),
+    ("orphans do not hide a failure", SAFE + "ALTER TABLE visits ADD FOREIGN KEY (customer) REFERENCES customers (id);\n"
+     "ALTER TABLE customers ALTER city SET NOT NULL;", {"orphan-rows", "fails-on-data"}, ["null values"]),
+    ("orphans cleaned up first", SAFE + "UPDATE visits SET customer = (SELECT min(id) FROM customers);\n"
+     "ALTER TABLE visits ADD FOREIGN KEY (customer) REFERENCES customers (id);", set(), []),
+    ("key to a new empty table", SAFE + "CREATE TABLE sites (id bigint PRIMARY KEY);\nALTER TABLE visits ADD FOREIGN KEY (customer) REFERENCES sites (id);",
+     {"fails-on-data"}, ["violates foreign key"]),
+    ("default without a parent", SAFE + "ALTER TABLE visits ADD COLUMN c2 bigint NOT NULL DEFAULT -5 REFERENCES customers (id);", {"fails-on-data"}, ["violates foreign key"]),
+    ("breaks rows that were valid", SAFE + "ALTER TABLE lines DROP CONSTRAINT lines_invoice_id_fkey;\nUPDATE lines SET invoice_id = -invoice_id - 9;\n"
+     "ALTER TABLE lines ADD FOREIGN KEY (invoice_id) REFERENCES invoices (id);", {"fails-on-data"}, ["violates foreign key"]),
+    ("accepted orphans", "-- migproof: allow orphan-rows\n" + SAFE + "ALTER TABLE visits ADD FOREIGN KEY (customer) REFERENCES customers (id);", set(), []),
     ("deletes rows", "DELETE FROM lines WHERE pos IS NOT NULL;", {"data-loss"}, ["public.lines lost"]),
     ("lost index", SAFE + "DROP INDEX customers_city;", {"slower-query"}, ["public.customers"]),
     ("collation change disables an index", SAFE + "DROP INDEX customers_city;\nCREATE INDEX ON customers (city COLLATE \"C\");",
@@ -90,6 +113,14 @@ def test_layouts(tmp):
     assert found[0].down == ["SELECT -2"] and found[0].in_tx and not found[1].in_tx
 
 
+def test_slow_empty_run_does_not_hide_a_lock():
+    step = {"sql": "CREATE INDEX", "ms": 6, "in_tx": False, "locks": {("public.t", "ShareLock")}, "rewritten": set(),
+            "scanned": {"public.t"}, "lock_timeout": "5s"}
+    found = mp.lock_findings(mp.Migration("m", [], [], False, set()), [step], [{"ms": 9}], {"public.t": 20_000},
+                             {"public.t": {"rows": 14_300_000}}, 300)
+    assert [f.code for f in found] == ["blocks"]
+
+
 def test_order(tmp):
     git = lambda *a: subprocess.run(["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
     d = Path(tmp) / "db"
@@ -106,15 +137,20 @@ def test_order(tmp):
 def test_check(dsn, tmp):
     base = Path(tmp) / "1_base.sql"
     base.write_text(BASE)
-    failed = 0
-    for i, (name, migration, codes, words) in enumerate(CASES):
+
+    def run(numbered):
+        i, (name, migration, codes, words) = numbered
         f = Path(tmp) / f"{i}.sql"
         f.write_text(migration)
-        findings, notes = mp.check(dsn, [base], [f], STATS, 20_000, 100, mp.split_sql(QUERIES))
+        # 300 ms: well above the cases on small tables on a busy machine, well below the ones on 14 million rows.
+        findings, notes = mp.check(dsn, [base], [f], STATS, 20_000, 300, mp.split_sql(QUERIES))
         got, text = {x.code for x in findings}, " ".join(x.message for x in findings)
         ok = got == codes and all(w in text for w in words) and not notes
-        failed += not ok
         print("ok  " if ok else "FAIL", name, "" if ok else f"\n     got {got}, want {codes} {words}\n     {text}\n     {notes}")
+        return ok
+
+    with ThreadPoolExecutor(2) as pool:
+        failed = list(pool.map(run, enumerate(CASES))).count(False)
     assert not failed, f"{failed} cases failed"
 
 
@@ -154,6 +190,7 @@ if __name__ == "__main__":
     test_split()
     with tempfile.TemporaryDirectory() as t:
         test_order(t)
+        test_slow_empty_run_does_not_hide_a_lock()
         test_layouts(t)
     with mp.server(os.environ.get("MIGPROOF_TEST_IMAGE", "postgres:17"), os.environ.get("MIGPROOF_TEST_SERVER")) as dsn, tempfile.TemporaryDirectory() as t:
         test_check(dsn, t)

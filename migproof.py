@@ -552,7 +552,7 @@ class LockSampler(threading.Thread):
 
 
 def run_migration(dsn, dbname, migration):
-    """Run one migration. Returns ([step], (statement, message) or None)."""
+    """Run one migration. Returns ([step], (statement, message, exception) or None)."""
     steps = []
     with connect(dsn, dbname) as conn, connect(dsn, dbname) as watcher:
         pid = conn.info.backend_pid
@@ -590,7 +590,7 @@ def run_migration(dsn, dbname, migration):
                     conn.execute("COMMIT")
                     ms += (time.perf_counter() - start) * 1000
             except psycopg.Error as e:
-                return steps, (statement, str(e).strip().splitlines()[0])
+                return steps, (statement, str(e).strip().splitlines()[0], e)
             finally:
                 if sampler:
                     sampler.done.set()
@@ -612,8 +612,58 @@ def run_migration(dsn, dbname, migration):
             try:
                 conn.execute("COMMIT")
             except psycopg.Error as e:  # deferred constraints are checked here
-                return steps, ("COMMIT", str(e).strip().splitlines()[0])
+                return steps, ("COMMIT", str(e).strip().splitlines()[0], e)
     return steps, None
+
+
+def added_foreign_key(conn, before, error):
+    """(child, columns, parent, columns) of the violated key, with the table names from before the migration, or None.
+
+    conn is the empty database, where the migration worked, so the key exists there."""
+    if not isinstance(error, psycopg.errors.ForeignKeyViolation):
+        return None
+    d = error.diag
+    row = conn.execute("""
+        SELECT k.conrelid::bigint, k.conkey::int[], k.confrelid::bigint, k.confkey::int[]
+        FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE k.contype = 'f' AND n.nspname = %s AND c.relname = %s AND k.conname = %s""",
+                       (d.schema_name, d.table_name, d.constraint_name)).fetchone()
+    if not row or row[0] not in before or row[2] not in before:
+        return None
+    return before[row[0]][0], row[1], before[row[2]][0], row[3]
+
+
+def give_parents(conn, key):
+    """Point rows that had no foreign key at real parents. Returns a query that finds such rows, or None if they must stay."""
+    child, columns, parent, refs = key
+    tables = {t["name"]: (oid, t["cols"]) for oid, t in catalog(conn).items()}
+    if child not in tables or parent not in tables:
+        return None
+    (oid, a), (ref, b) = tables[child], tables[parent]
+    if not (set(columns) <= a.keys() and set(refs) <= b.keys()):
+        return None  # the migration adds the column, so it also chose the values
+    if conn.execute("SELECT 1 FROM pg_constraint WHERE contype = 'f' AND convalidated AND conrelid = %s AND confrelid = %s "
+                    "AND conkey::int[] = %s::int[] AND confkey::int[] = %s::int[]", (oid, ref, columns, refs)).fetchone():
+        return None  # the rows were valid, so the migration broke them
+    pairs = [(quote(a[x]["name"]), quote(b[y]["name"])) for x, y in zip(columns, refs)]
+    filled = " AND ".join(f"c.{x} IS NOT NULL" for x, _ in pairs)
+    orphans = (f"FROM {child} c WHERE {filled} AND NOT EXISTS "
+               f"(SELECT 1 FROM {parent} p WHERE {' AND '.join(f'p.{y} = c.{x}' for x, y in pairs)})")
+    try:
+        try:
+            changed = conn.execute(f"""
+                WITH p AS (SELECT {', '.join(f'{y} AS k{i}' for i, (_, y) in enumerate(pairs))}, row_number() OVER () AS n FROM {parent}
+                           WHERE {' AND '.join(f'{y} IS NOT NULL' for _, y in pairs)}),
+                     r AS (SELECT c.tableoid AS t, c.ctid AS id, row_number() OVER () AS n FROM {child} c WHERE {filled})
+                UPDATE {child} c SET {', '.join(f'{x} = p.k{i}' for i, (x, _) in enumerate(pairs))}
+                FROM r JOIN p ON p.n = (r.n - 1) % (SELECT count(*) FROM p) + 1 WHERE c.tableoid = r.t AND c.ctid = r.id""").rowcount
+        except psycopg.errors.UniqueViolation:  # one row per parent: keep the rows that have one
+            conn.execute(f"DELETE {orphans}")
+            changed = conn.execute(f"SELECT count(*) FROM {child} c WHERE {filled}").fetchone()[0]
+        conn.execute("ANALYZE")
+    except psycopg.Error:
+        return None
+    return f"SELECT count(*) {orphans}" if changed else None
 
 
 def data_summary(conn):
@@ -709,7 +759,9 @@ def lock_findings(migration, steps, empty_steps, seeded, stats, max_block_ms):
             production = stats.get(table, {}).get("rows")
             if production and seeded.get(table):
                 factor = max(factor, production / seeded[table])
-        base = min(empty_steps[i]["ms"], step["ms"]) if i < len(empty_steps) else 0
+        # The time without data does not grow with the table. On a busy machine it can look as long as the whole
+        # statement, which would hide a real lock, so at least half of the measured time is scaled up.
+        base = min(empty_steps[i]["ms"], step["ms"] / 2) if i < len(empty_steps) else 0
         estimates.append(base + (step["ms"] - base) * factor)
     worst = {}
     for i, step in enumerate(steps):
@@ -753,7 +805,7 @@ def check(dsn, base_files, new_files, stats=None, rows=20_000, max_block_ms=1000
             seeded, notes = seed(c, rows, stats)
         for m in migrations:
             with connect(dsn, empty) as c:
-                schema_before = schema_of(c)
+                schema_before, tables_before = schema_of(c), relations(c)
             down_db = dbs.create(f"down{len(dbs.names)}", template=empty) if m.down else None
             empty_steps, error = run_migration(dsn, empty, m)
             if error:
@@ -769,11 +821,30 @@ def check(dsn, base_files, new_files, stats=None, rows=20_000, max_block_ms=1000
                         diff = schema_diff(schema_before, schema_of(c))
                     if diff:
                         findings.append(Finding("error", "rollback", m.name, "up then down does not restore the schema:\n  " + "\n  ".join(diff[:10])))
-            with connect(dsn, full) as c:
-                data = data_summary(c)
-                counts = {name: count for name, count, _ in data.values()}
-                plans = check_queries(c, queries)
-            steps, error = run_migration(dsn, full, m)
+            # A copy to start again from, in case a new foreign key meets rows without a parent.
+            copy = dbs.create(f"copy{len(dbs.names)}", template=full) if re.search(r"REFERENCES|VALIDATE", " ".join(m.up), re.I) else None
+            repaired = set()
+            while True:
+                with connect(dsn, full) as c:
+                    data = data_summary(c)
+                    counts = {name: count for name, count, _ in data.values()}
+                    plans = check_queries(c, queries)
+                steps, error = run_migration(dsn, full, m)
+                if not error or not copy:
+                    break
+                with connect(dsn, empty) as c:
+                    key = added_foreign_key(c, tables_before, error[2])
+                if not key or str(key) in repaired:
+                    break
+                with connect(dsn, copy) as c:
+                    query = give_parents(c, key)
+                if not query:
+                    break
+                repaired.add(str(key))
+                findings.append(Finding("warning", "orphan-rows", m.name,
+                                        f"{key[0]} had no foreign key to {key[2]}, so it may hold rows without a parent. One such row makes this "
+                                        f"fail: {short(error[0])}\n  this must return 0 in production: {query}"))
+                full = dbs.create(f"full{len(dbs.names)}", template=copy)
             if error:
                 findings.append(Finding("error", "fails-on-data", m.name,
                                         f"passes on an empty database, fails on rows the schema allows: {error[1]}\n  in: {short(error[0])}"))
