@@ -85,6 +85,10 @@ CASES = [
     ("syntax error", "ALTER TABEL x;", {"fails"}, ["syntax error"]),
     ("good down", "-- migrate:up\n" + SAFE + "ALTER TABLE invoices ADD COLUMN memo text;\n-- migrate:down\nALTER TABLE invoices DROP COLUMN memo;", set(), []),
     ("incomplete down", "-- +goose Up\nCREATE TYPE t AS ENUM ('a');\nCREATE TABLE z (t t);\n-- +goose Down\nDROP TABLE z;", {"rollback"}, ["extra enum"]),
+    ("enum value stays after down", "-- +goose Up\nALTER TYPE mood ADD VALUE IF NOT EXISTS 'odd';\n-- +goose Down\nSELECT 1;", set(), []),
+    ("enum value blocks a second up", "-- +goose Up\nALTER TYPE mood ADD VALUE 'odd';\n-- +goose Down\nSELECT 1;", {"rollback"}, ["up again fails"]),
+    ("drops several things", SAFE + "ALTER TABLE customers DROP city, DROP mood;\nDROP TABLE lines, tasks;", {"data-loss", "breaks-query"},
+     ["2 tables are gone", "2 columns are gone", "public.tasks"]),
     ("broken down", "-- +goose Up\nCREATE TABLE z (id int);\n-- +goose Down\nDROP TABLE zz;", {"rollback"}, ["does not exist"]),
 ]
 
@@ -105,12 +109,20 @@ def test_split():
 
 def test_layouts(tmp):
     d = Path(tmp) / "layouts"
-    for name, text in {"2_b.up.sql": "SELECT 2; SELECT 3;", "2_b.down.sql": "SELECT -2;", "10_c.sql": "SELECT 10;",
-                       "20260101_init/migration.sql": "SELECT 20;"}.items():
+    for name, text in {"2_b.up.sql": "SELECT 2; SELECT 3;", "2_b.down.sql": "SELECT -2;", "10_c.sql": "SELECT 10;"}.items():
         (d / name).parent.mkdir(parents=True, exist_ok=True)
         (d / name).write_text(text)
     found = [mp.parse_migration(f) for f in mp.migration_files(d)]
-    assert [m.name for m in found] == ["2_b.up.sql", "10_c.sql", "20260101_init/migration.sql"]
+    assert [m.name for m in found] == ["2_b.up.sql", "10_c.sql"]
+    prisma = Path(tmp) / "prisma"
+    for name in ("20250409154352_a", "20250625_b", "20250701000000_c"):
+        (prisma / name).mkdir(parents=True)
+        (prisma / name / "migration.sql").write_text("SELECT 1;")
+    (prisma / "notes.sql").write_text("SELECT 1;")
+    assert [f.parent.name[-1] for f in mp.migration_files(prisma)] == ["a", "b", "c"]
+    (prisma / "20250625_b/migration.sql").write_text("SET lock_timeout = 0; CREATE INDEX CONCURRENTLY i ON t (a);")
+    (prisma / "20250701000000_c/migration.sql").write_text("SELECT 1; SELECT 2;")
+    assert [mp.parse_migration(f).in_tx for f in mp.migration_files(prisma)] == [False, False, True]
     assert found[0].down == ["SELECT -2"] and found[0].in_tx and not found[1].in_tx
 
 
@@ -224,6 +236,31 @@ def test_stats_make_data_realistic(dsn, tmp):
     assert mp.check(dsn, [base], [new], stats)[0] == []
 
 
+def test_generator_fills_strict_tables(dsn, tmp):
+    """Patterns from real projects that once left tables empty."""
+    base = Path(tmp) / "strict.sql"
+    base.write_text("""
+    CREATE TYPE kind AS ENUM ('cron', 'hook');
+    CREATE TABLE a (id uuid PRIMARY KEY, doc jsonb NOT NULL CHECK (jsonb_typeof(doc) = 'object'), list jsonb NOT NULL CHECK (jsonb_typeof(list) = 'array'),
+      kinds kind[] NOT NULL, codes varchar(5)[] NOT NULL, scope text NOT NULL CHECK (scope <> ''));
+    CREATE TABLE b (id int PRIMARY KEY, a_id uuid REFERENCES a (id), system text CHECK (length(system) > 0),
+      CHECK ((a_id IS NULL) <> (system IS NULL)));
+    CREATE TABLE c (id int PRIMARY KEY, b_id int NOT NULL REFERENCES b (id), kind kind NOT NULL, cron text, zone text, open boolean NOT NULL, client text NOT NULL,
+      CHECK ((kind = 'cron') = (cron IS NOT NULL AND zone IS NOT NULL)), CHECK ((kind = 'hook' AND client = '*') OR (kind = 'cron' AND client <> '*')),
+      CHECK (open = (client = '*')));
+    CREATE TABLE d (kind text NOT NULL CHECK (kind IN ('x', 'y')), id int NOT NULL, PRIMARY KEY (kind, id), size int CHECK (size > 5 OR size IS NULL),
+      flags bit(9) NOT NULL);
+    CREATE TABLE f (name varchar(50) PRIMARY KEY CHECK (name ~ '^[a-z][a-z0-9-]*$'), email text NOT NULL CHECK (email ~* '^[^@ ]+@[^@ ]+[.][a-z]+$'),
+      path text NOT NULL CHECK (path ~ '^[ufg](/[a-z0-9-]+){2,}$'));
+    CREATE TABLE e (kind text NOT NULL, id int NOT NULL, FOREIGN KEY (kind, id) REFERENCES d (kind, id));""")
+    with mp.Databases(dsn) as dbs:
+        name = dbs.create("strict")
+        mp.build_baseline(dsn, name, [base])
+        with mp.connect(dsn, name) as c:
+            seeded, notes = mp.seed(c, 1000, {})
+    assert not notes and min(seeded.values()) > 100, (seeded, notes)
+
+
 def test_live(dsn, tmp):
     """stats and drift read a live database without changing it."""
     base = Path(tmp) / "base.sql"
@@ -258,6 +295,7 @@ if __name__ == "__main__":
         test_check(dsn, t)
         test_stats_make_data_realistic(dsn, t)
         test_live(dsn, t)
+        test_generator_fills_strict_tables(dsn, t)
         test_action(dsn, t)
         test_leaves_nothing_behind(dsn)
         json.loads(mp.report([mp.Finding("error", "x", "f", "a|b\nc")], ["n"], "json"))

@@ -95,7 +95,9 @@ your production version. Tested on PostgreSQL 15, 16 and 17.
   NULLs or no duplicates in production are generated that way too.
 - `orphan-rows` only appears when the generated values happen to have no parent. Always check production before adding a
   foreign key to a column that had none.
-- Column types from extensions are filled with NULL, or the table is tested empty and a note says so.
+- Some tables cannot be filled: intricate CHECK constraints, partitioned tables without partitions, required columns of
+  extension types. A note lists them. For those tables, no findings means little.
+- Migrations written in Go (goose) are skipped, so later ones may fail to build. Start from a schema dump instead.
 - Drift and rollback checks do not compare grants, comments or owners.
 - Migrations written in code (Alembic, Rails) must be rendered to SQL first, for example `alembic upgrade --sql`.
 

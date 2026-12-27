@@ -124,6 +124,9 @@ def parse_migration(path):
     own_tx = any(re.match(r"\s*(BEGIN|START\s+TRANSACTION)\b", strip_comments(s), re.I) for s in statements)
     name = path.parent.name + "/" + path.name if path.name == "migration.sql" else path.name
     allow = set(re.findall(r"^--\s*migproof:\s*allow\s+([\w-]+)", text, re.M))
+    # Recent Prisma sends each statement on its own, which files that build an index concurrently rely on.
+    if path.name == "migration.sql" and any(re.match(r"CREATE\s+(UNIQUE\s+)?INDEX\s+CONCURRENTLY\b", strip_comments(s), re.I) for s in statements):
+        no_tx = True
     # A file with a single statement is not wrapped in a transaction by any common runner
     # in a way that matters, and CREATE INDEX CONCURRENTLY relies on that.
     return Migration(name, statements, down and split_sql(down), not (no_tx or own_tx or len(statements) == 1), allow)
@@ -145,6 +148,9 @@ def migration_files(path):
     def key(p):
         return [(0, int(t), "") if t.isdigit() else (1, 0, t) for t in re.split(r"(\d+)", str(p.relative_to(path)))]
 
+    prisma = [p for p in files if p.name == "migration.sql"]
+    if prisma:  # Prisma sorts its directories by name and ignores other files
+        return sorted(prisma)
     return sorted(files, key=key)
 
 
@@ -245,7 +251,7 @@ def catalog(conn):
                CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END,
                a.attnotnull OR t.typnotnull, a.attgenerated <> '',
                (SELECT array_agg(enumlabel ORDER BY enumsortorder) FROM pg_enum
-                WHERE enumtypid = COALESCE(NULLIF(t.typbasetype, 0), t.oid))
+                WHERE enumtypid = CASE WHEN t.typcategory = 'A' THEN t.typelem ELSE COALESCE(NULLIF(t.typbasetype, 0), t.oid) END)
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
         JOIN pg_type t ON t.oid = a.atttypid
@@ -295,7 +301,10 @@ def generator(tables, rows, stats):
                 t["one_to_one"] |= group
     referenced = {(ref, k) for t in tables.values() for _, ref, refkey in t["fks"] for k in refkey}
 
-    def value(oid, num, g, seen=()):
+    # Another random number for every row, attempt and column.
+    dice = lambda seed: f"(hashint8extended(g::bigint * 64 + k, {seed}) & 1048575)"
+
+    def value(oid, num, g, seen=(), attempt=None):
         t, col = tables[oid], tables[oid]["cols"][num]
         known = stats.get(t["name"], {}).get("columns", {}).get(col["name"], {})
         unique = num in t["unique"] or known.get("n_distinct") == -1
@@ -313,41 +322,62 @@ def generator(tables, rows, stats):
                 expr = value(ref, refkey[key.index(num)], row, (*seen, (oid, num)))
                 break
         if expr is None:
-            expr = literal_values(t, num, g) if not unique else None
-            expr = expr or scalar(col, g, unique)
+            options = literals(t, num, unique)
+            if attempt and (oid, num) not in referenced:
+                plain = scalar(col, g, True) if unique else scalar(col, dice(num + 5000), False)
+                options = [*options, *shapes(t, num, g), *([plain] if plain else [])]
+                expr = choose(options, dice(num)) if options else None
+            else:
+                expr = choose(options, f"({g})") if options else scalar(col, g, unique)
         if expr is None:
             return None if col["notnull"] else f"NULL::{col['base']}"
-        expr = f"({expr})::{col['base']}"
+        # Unquoted, bit means bit(1).
+        expr = f"({expr})::" + ('"bit"' if col["base"] == "bit" else col["base"])
+        if nullable and attempt and any(num in key for key, _ in t["checks"]):
+            return f"CASE WHEN {dice(-num)} % 2 = 0 THEN NULL ELSE {expr} END"
         return f"CASE WHEN ({g}) % 10 = 0 THEN NULL ELSE {expr} END" if nullable else expr
 
     return value
 
 
-def literal_values(table, num, g):
-    """Use the literals of a CHECK constraint, so status IN ('a', 'b') gets valid rows."""
-    col = table["cols"][num]
+def shapes(table, num, g):
+    """Common formats, for a text column with a pattern check: a name, an email address, a path and a URL."""
+    if table["cols"][num]["base"] not in ("text", "character varying", "citext") or not any(num in k and "~" in e for k, e in table["checks"]):
+        return []
+    return [f"'a' || ({g})", f"'a' || ({g}) || '@b.co'", f"'u/a' || ({g}) || '/b'", f"'https://b.co/' || ({g})"]
+
+
+def literals(table, num, unique=False):
+    """The values that the CHECK constraints of a column mention, as SQL, when they fit its type.
+
+    For a unique column only a list of allowed values counts."""
+    base, out = table["cols"][num]["base"], []
     for key, expr in table["checks"]:
-        if num not in key:
+        if num not in key or unique and "= ANY (" not in expr:
             continue
-        strings = re.findall(r"'((?:[^']|'')*)'::(?:text|character varying|bpchar)", expr)
-        if strings:
-            return f"(ARRAY[{', '.join(chr(39) + s + chr(39) for s in strings)}])[1 + ({g}) % {len(strings)}]"
-        numbers = re.findall(r"(?<![\w.'])\d+(?:\.\d+)?", re.sub(r"'(\d+(?:\.\d+)?)'::", r" \1 ", expr))
-        if numbers and re.match(r"(small|big)?int|numeric|real|double", col["base"]):
-            around = sorted({float(n) + d for n in numbers for d in (-1, 0, 1)})
-            around = [int(x) if x == int(x) else x for x in around]
-            return f"(ARRAY[{', '.join(map(str, around))}]::numeric[])[1 + ({g}) % {len(around)}]"
-    return None
+        if base in ("text", "character varying", "character", "citext"):
+            out += [f"'{x}'" for x in re.findall(r"'((?:[^']|'')*)'::(?:text|character varying|bpchar)", expr)]
+        elif base in ("json", "jsonb"):
+            out += ["'[]'"] if "'array'" in expr else []
+        elif base in ("smallint", "integer", "bigint", "numeric", "real", "double precision"):
+            numbers = re.findall(r"(?<![\w.'])\d+(?:\.\d+)?", re.sub(r"'(\d+(?:\.\d+)?)'::", r" \1 ", expr))
+            around = {float(n) + d for n in numbers for d in (-1, 0, 1)}
+            out += [str(int(x) if x == int(x) else x) for x in sorted(around)]
+    return list(dict.fromkeys(out))
+
+
+def choose(options, n):
+    return f"CASE {n} % {len(options)} " + " ".join(f"WHEN {i} THEN {x}" for i, x in enumerate(options)) + " END"
 
 
 def scalar(col, g, unique):
     base, mod, g = col["base"], col["mod"], f"({g})"
+    if base.endswith("[]"):
+        inner = scalar({**col, "base": base[:-2]}, g, unique)
+        return inner and f"ARRAY[{inner}]::{base}"
     if col["labels"]:
         labels = ", ".join("'" + x.replace("'", "''") + "'" for x in col["labels"])
         return f"(ARRAY[{labels}])[1 + {g} % {len(col['labels'])}]"
-    if base.endswith("[]"):
-        inner = scalar({**col, "base": base[:-2], "mod": -1}, g, unique)
-        return inner and f"ARRAY[{inner}]::{base}"
     limits = {"smallint": 2**15 - 1, "integer": 2**31 - 1, "bigint": 2**63 - 1}
     if base in limits:
         return g if unique else (
@@ -391,6 +421,8 @@ def scalar(col, g, unique):
         "tsvector": f"to_tsvector('simple', {g}::text)",
         "bigserial": g,
         "oid": g,
+        "bit": f"({g} % 2147483647)::int::bit({max(mod, 1)})",
+        "bit varying": f"({g} % 2147483647)::int::bit(32)::bit varying({mod if mod > 0 else 32})",
     }
     return simple.get(base)
 
@@ -406,7 +438,7 @@ def seed(conn, wanted, stats):
         if any(t["cols"][k]["base"] == "smallint" for k in t["unique"]):
             rows[oid] = min(rows[oid], 2**15 - 1)
     value = generator(tables, rows, stats)
-    notes = []
+    empty = {}  # {table: reason}
     conn.execute("SET session_replication_role = replica")  # no triggers or FK checks while loading
     for oid, t in tables.items():
         if not rows[oid]:
@@ -417,18 +449,29 @@ def seed(conn, wanted, stats):
         reason = f"no generator for column {', '.join(missing)}" if missing else None
         if not reason and cols:
             names = ", ".join(quote(c["name"]) for c in cols.values())
-            picked = ", ".join(f"{exprs[k]} AS {quote(c['name'])}" for k, c in cols.items())
+            picked = lambda exprs: ", ".join(f"{exprs[k]} AS {quote(c['name'])}" for k, c in cols.items())
             generated = {k for k, c in t["cols"].items() if c["gen"]}
             checks = [f"({e}) IS NOT FALSE" for key, e in t["checks"] if not key & generated]
             where = " WHERE " + " AND ".join(checks) if checks else ""
+            insert = f"INSERT INTO {t['name']} ({names}) OVERRIDING SYSTEM VALUE SELECT {names} FROM "
+            series, count = f"generate_series(1, {rows[oid]}) g", 0
             try:
-                conn.execute(f"INSERT INTO {t['name']} ({names}) OVERRIDING SYSTEM VALUE SELECT {names} FROM "
-                             f"(SELECT {picked} FROM generate_series(1, {rows[oid]}) g) s{where} ON CONFLICT DO NOTHING")
+                count = conn.execute(f"{insert} (SELECT {picked(exprs)} FROM {series}) s{where} ON CONFLICT DO NOTHING").rowcount
             except psycopg.Error as e:
                 reason = str(e).splitlines()[0]
-        count = conn.execute(f"SELECT count(*) FROM {t['name']}").fetchone()[0]
-        if not count:
-            notes.append(f"{t['name']} was tested empty: {reason or 'no generated row passes its CHECK constraints'}")
+            if checks and count < rows[oid] / 2:  # rules that tie columns together: try random combinations for every row
+                tries = picked({k: value(oid, k, "g", attempt="k") for k in cols})
+                try:
+                    with conn.transaction():
+                        conn.execute(f"DELETE FROM {t['name']}")
+                        again = conn.execute(f"{insert} {series} CROSS JOIN LATERAL (SELECT * FROM (SELECT {tries} FROM generate_series(1, 60) k) x"
+                                             f"{where} LIMIT 1) s ON CONFLICT DO NOTHING").rowcount
+                        if again <= count:
+                            raise psycopg.Rollback
+                except psycopg.Error as e:
+                    reason = reason or str(e).splitlines()[0]
+        if not conn.execute(f"SELECT count(*) FROM {t['name']}").fetchone()[0]:
+            empty[t["name"]] = reason or "no generated row passes the CHECK constraints"
     deleted = 1
     while deleted:  # a row whose parent was not created would be data the schema forbids
         deleted = 0
@@ -450,9 +493,17 @@ def seed(conn, wanted, stats):
     conn.execute("ANALYZE")
     seeded = {t["name"]: conn.execute(f"SELECT count(*) FROM {t['name']}").fetchone()[0] for t in tables.values()}
     for name, count in seeded.items():
-        if not count and not any(n.startswith(name + " ") for n in notes) and stats.get(name, {}).get("rows") != 0:
-            notes.append(f"{name} was tested empty: no generated row has all its parents")
+        if not count and name not in empty and stats.get(name, {}).get("rows") != 0:
+            empty[name] = "no generated row has all its parents"
+    notes = []
+    for reason in dict.fromkeys(empty.values()):
+        names = [n for n, r in empty.items() if r == reason]
+        notes.append(f"tested empty, {reason}: {listing(names)}")
     return seeded, notes
+
+
+def listing(names, limit=8):
+    return ", ".join(names[:limit]) + (f" and {len(names) - limit} more" if len(names) > limit else "")
 
 
 def quote(name):
@@ -682,7 +733,7 @@ def data_summary(conn):
 
 def data_problems(conn, before):
     """[(code, message)] from comparing the data with what was there before the migration."""
-    out = []
+    out, tables_gone, columns_gone, rows_gone = [], [], [], []
     tables = dict(conn.execute("""SELECT c.oid, format('%I.%I', n.nspname, c.relname) FROM pg_class c
                                   JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p')"""))
     renamed = "Code that is still running with the old name fails until it is deployed again"
@@ -690,19 +741,19 @@ def data_problems(conn, before):
         name = tables.get(oid)
         if not name:
             if count:
-                out.append(("data-loss", f"table {old_name} is gone, and it can hold data"))
+                tables_gone.append(old_name)
             continue
         if name != old_name:
             out.append(("rename", f"table {old_name} is now {name}. {renamed}"))
         now = conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
         if now < count:
-            out.append(("data-loss", f"{name} lost {count - now} of {count} test rows"))
+            rows_gone.append(f"{name} lost {count - now} of {count} test rows")
         columns = {n: (c, t) for n, c, t in conn.execute(
             "SELECT attnum::int, attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = %s AND NOT attisdropped", (oid,))}
         for num, (old_col, old_type, filled, digest) in cols.items():
             if num not in columns:
                 if filled:
-                    out.append(("data-loss", f"column {name}.{old_col} is gone, and it can hold data"))
+                    columns_gone.append(f"{name}.{old_col}")
                 continue
             col, new_type = columns[num]
             if col != old_col:
@@ -719,6 +770,12 @@ def data_problems(conn, before):
                     continue
                 if not same:
                     out.append(("data-loss", f"{name}.{col}: values change when {old_type} becomes {new_type} (rounded or cut)"))
+    for kind, gone in (("table", tables_gone), ("column", columns_gone)):
+        if gone:
+            out.append(("data-loss", f"{kind} {gone[0]} is gone, and it can hold data" if len(gone) == 1 else
+                        f"{len(gone)} {kind}s are gone, and they can hold data: {listing(gone, 20)}"))
+    if rows_gone:
+        out.append(("data-loss", listing(rows_gone, 20)))
     return out
 
 
@@ -818,7 +875,16 @@ def check(dsn, base_files, new_files, stats=None, rows=20_000, max_block_ms=1000
                     findings.append(Finding("error", "rollback", m.name, f"the down migration fails: {error[1]}\n  in: {short(error[0])}"))
                 else:
                     with connect(dsn, down_db) as c:
-                        diff = schema_diff(schema_before, schema_of(c))
+                        after = schema_of(c)
+                    # PostgreSQL cannot remove an enum value, so one that stays is fine if the migration can run again.
+                    label = lambda text: set(re.findall(r"'(?:[^']|'')*'", text or ""))
+                    grown = {k for k, v in schema_before.items() if k[0] == "enum" and label(v) < label(after.get(k))}
+                    diff = schema_diff(schema_before, {**after, **{k: schema_before[k] for k in grown}})
+                    if grown and not diff:
+                        _, error = run_migration(dsn, down_db, m)
+                        if error:
+                            findings.append(Finding("error", "rollback", m.name,
+                                                    f"up, down and up again fails: {error[1]}\n  in: {short(error[0])}"))
                     if diff:
                         findings.append(Finding("error", "rollback", m.name, "up then down does not restore the schema:\n  " + "\n  ".join(diff[:10])))
             # A copy to start again from, in case a new foreign key meets rows without a parent.
