@@ -77,7 +77,7 @@ The same check without GitHub: `migproof check --base migrations/ --against orig
 `--base` is a migrations directory or a `pg_dump --schema-only --no-owner --no-privileges` file. goose, dbmate,
 golang-migrate, Prisma and plain numbered `.sql` files are understood, with their down migrations.
 
-Run it with [uv](https://docs.astral.sh/uv/): `uvx --from git+https://github.com/a-kash-singh/migproof@v1 migproof check ...`
+Run it with [uv](https://docs.astral.sh/uv/): `uvx migproof check ...`, or install it with `pip install migproof`
 
 It needs Python 3.10+ and Docker, or `--server` with a throwaway PostgreSQL superuser URL. Pass `--image` to match
 your production version. Tested on PostgreSQL 15, 16 and 17.

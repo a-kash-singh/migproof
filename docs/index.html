@@ -98,8 +98,7 @@ key constraint does not exist</pre></div>
 <h2>Use it</h2>
 <div class="two">
 <div><h3>On your machine</h3><p>Needs Docker and <a href="https://docs.astral.sh/uv/">uv</a>.</p>
-<pre class="box" tabindex="0">uvx --from git+https://github.com/a-kash-singh/migproof@v1 \
-  migproof check --base migrations/ \
+<pre class="box" tabindex="0">uvx migproof check --base migrations/ \
   --against origin/main</pre>
 <p>For times at your size, save row counts first. This reads statistics, never values.</p>
 <pre class="box" tabindex="0">migproof stats "$PRODUCTION_URL" > stats.json
