@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -132,6 +133,67 @@ def test_order(tmp):
     for n in ("3_late.sql", "10_same.sql", "11_fine.sql"):
         (d / n).write_text("SELECT 1;")
     assert {f.file for f in mp.order_problems(d, "main")} == {"3_late.sql", "10_same.sql"}
+    (d / "3_late.sql").write_text("-- migproof: allow order\nSELECT 1;")
+    assert {f.file for f in mp.order_problems(d, "main")} == {"10_same.sql"}
+
+
+def test_action(dsn, tmp):
+    """action.sh in a repository with a pull request, with a stand-in for the gh command that keeps one comment in a file."""
+    root = Path(tmp) / "action"
+    origin, repo, bin_ = root / "origin", root / "repo", root / "bin"
+    for d in (origin / "db", bin_):
+        d.mkdir(parents=True)
+    git = lambda cwd, *a: subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
+    git(origin, "init", "-q", "-b", "main")
+    (origin / "db/2_base.sql").write_text("CREATE TABLE t (id int PRIMARY KEY, a int);")
+    git(origin, "add", "."), git(origin, "commit", "-qm", "x")
+    subprocess.run(["git", "clone", "-q", "--depth=1", f"file://{origin}", str(repo)], check=True)
+    git(repo, "checkout", "-qb", "feature")
+    git(repo, "update-ref", "-d", "refs/remotes/origin/main")  # actions/checkout does not fetch the base branch
+    (bin_ / "migproof").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{Path(mp.__file__).resolve()}" "$@"\n')
+    (bin_ / "gh").write_text(f"""#!/bin/sh
+echo "$@" >> {root}/calls
+[ -e {root}/readonly ] && {{ echo "HTTP 403" >&2; exit 1; }}
+case "$*" in
+  *--paginate*) [ -e {root}/comment ] && echo 77; exit 0 ;;
+esac
+for a; do case "$a" in body=@*) cp "${{a#body=@}}" {root}/comment ;; esac; done
+""")
+    for f in bin_.iterdir():
+        f.chmod(0o755)
+
+    def run(**extra):
+        (root / "calls").write_text("")
+        env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "RUNNER_TEMP": str(root), "GITHUB_STEP_SUMMARY": str(root / "summary"),
+               "GITHUB_BASE_REF": "main", "GITHUB_REPOSITORY": "o/r", "PR": "5", "MIGRATIONS": "db", "BASE": "", "STATS": "", "QUERIES": "",
+               "IMAGE": "", "SERVER": dsn, "MAX_BLOCK_MS": "1000", "COMMENT": "true", **extra}
+        p = subprocess.run(["bash", str(Path(mp.__file__).resolve().parent / "action.sh")], cwd=repo, env=env, capture_output=True, text=True)
+        comment = (root / "comment").read_text() if (root / "comment").exists() else None
+        return p.returncode, comment, (root / "calls").read_text(), p.stdout + p.stderr
+
+    code, comment, calls, log = run()
+    assert (code, comment) == (0, None), log  # nothing new, so no comment
+
+    (repo / "db/10_b.sql").write_text("ALTER TABLE t ALTER b SET NOT NULL;")  # needs 3_a.sql to run first
+    (repo / "db/3_a.sql").write_text("ALTER TABLE t ADD b int; UPDATE t SET b = a;")
+    code, comment, calls, log = run()
+    assert code == 1 and "fails-on-data" in comment and "10_b.sql" in comment and "issues/5/comments" in calls, log
+    assert "fails-on-data" in (root / "summary").read_text()
+
+    (repo / "db/10_b.sql").unlink()
+    code, comment, calls, log = run()
+    assert code == 0 and "0 errors" in comment and "issues/comments/77" in calls, log  # the same comment is updated
+
+    code, comment, calls, log = run(COMMENT="false")
+    assert code == 0 and calls == "", log
+
+    (root / "readonly").touch()  # a pull request from a fork
+    code, comment, calls, log = run()
+    assert code == 0 and "::warning::" in log, log
+    (root / "readonly").unlink()
+
+    code, comment, calls, log = run(STATS="$(touch pwned); missing.json")
+    assert code != 0 and "could not run" in comment and not (repo / "pwned").exists(), log
 
 
 def test_check(dsn, tmp):
@@ -196,6 +258,7 @@ if __name__ == "__main__":
         test_check(dsn, t)
         test_stats_make_data_realistic(dsn, t)
         test_live(dsn, t)
+        test_action(dsn, t)
         test_leaves_nothing_behind(dsn)
         json.loads(mp.report([mp.Finding("error", "x", "f", "a|b\nc")], ["n"], "json"))
         assert "a\\|b<br>c" in mp.report([mp.Finding("error", "x", "f", "a|b\nc")], [], "markdown")

@@ -1,0 +1,51 @@
+name: migproof
+description: Run new PostgreSQL migrations against hostile, production-sized data and comment on the pull request
+branding:
+  icon: database
+  color: blue
+inputs:
+  migrations:
+    description: Migrations directory
+    required: true
+  base:
+    description: A pg_dump --schema-only file to start from, instead of the migrations that are already merged
+    default: ""
+  stats:
+    description: Output file of "migproof stats", for times at production size
+    default: ""
+  queries:
+    description: SQL file with queries the running app sends
+    default: ""
+  image:
+    description: PostgreSQL docker image. Use your production version
+    default: postgres:17
+  max-block-ms:
+    description: Longest acceptable block of a table, in milliseconds
+    default: "1000"
+  comment:
+    description: Comment on the pull request. Needs "pull-requests write" permission
+    default: "true"
+  token:
+    description: Token used to comment
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - name: Install migproof
+      shell: bash
+      run: |
+        python3 -m venv "$RUNNER_TEMP/migproof-venv"
+        "$RUNNER_TEMP/migproof-venv/bin/pip" install -q "$GITHUB_ACTION_PATH"
+    - name: Check new migrations
+      shell: bash
+      run: PATH="$RUNNER_TEMP/migproof-venv/bin:$PATH" "$GITHUB_ACTION_PATH/action.sh"
+      env:
+        MIGRATIONS: ${{ inputs.migrations }}
+        BASE: ${{ inputs.base }}
+        STATS: ${{ inputs.stats }}
+        QUERIES: ${{ inputs.queries }}
+        IMAGE: ${{ inputs.image }}
+        MAX_BLOCK_MS: ${{ inputs.max-block-ms }}
+        COMMENT: ${{ inputs.comment }}
+        GH_TOKEN: ${{ inputs.token }}
+        PR: ${{ github.event.pull_request.number }}

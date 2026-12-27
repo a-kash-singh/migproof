@@ -39,6 +39,35 @@ Two more commands:
 - `migproof order migrations/ --against origin/main` finds new files that reuse a version, or sort before one
   that is already merged.
 
+## On every pull request
+
+```yaml
+# .github/workflows/migrations.yml
+on:
+  pull_request:
+    paths: ["migrations/**"]
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  migproof:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: a-kash-singh/migproof@main
+        with:
+          migrations: migrations
+          image: postgres:16        # your production version
+          stats: migproof-stats.json  # optional, from `migproof stats`, committed to the repository
+```
+
+It checks the migrations that are not on the target branch yet and keeps one comment on the pull request up to
+date. The job fails when there is an error. Other inputs: `base`, `queries`, `max-block-ms`, `comment`, `token`.
+Pull requests from forks get the report in the job summary, because GitHub gives them no permission to comment.
+An already merged migration that the pull request edits is not checked again.
+
+The same check without GitHub: `migproof check --base migrations/ --against origin/main`
+
 ## Input
 
 `--base` is a migrations directory or a `pg_dump --schema-only --no-owner --no-privileges` file. goose, dbmate,

@@ -896,19 +896,23 @@ def collect_stats(url):
     return out
 
 
+def merged_files(directory, base_ref):
+    """The .sql files of the directory that are already on the base branch, relative to the directory."""
+    git = subprocess.run(["git", "-C", str(directory), "ls-tree", "-rz", "--name-only", base_ref, "--", "."], capture_output=True, text=True)
+    if git.returncode:
+        raise SystemExit(git.stderr.strip())
+    return {p for p in git.stdout.split("\0") if p.endswith(".sql")}
+
+
 def order_problems(directory, base_ref):
     """New files that sort before, or share a version with, a file already on the base branch."""
-    git = lambda *a: subprocess.run(["git", "-C", str(directory), *a], check=True, capture_output=True, text=True).stdout
-    try:
-        merged = {Path(p).as_posix() for p in git("ls-tree", "-r", "--name-only", base_ref, "--", ".").splitlines() if p.endswith(".sql")}
-    except subprocess.CalledProcessError as e:
-        raise SystemExit(e.stderr.strip())
+    merged = merged_files(directory, base_ref)
     names = [p.relative_to(directory).as_posix() for p in migration_files(directory)]
     problems, last = [], max((i for i, n in enumerate(names) if n in merged), default=-1)
     version = lambda n: re.match(r"[A-Za-z]?(\d+)", n)
     taken = {int(v[1]): n for n in merged if (v := version(n)) and not n.endswith(".down.sql")}
     for i, n in enumerate(names):
-        if n in merged:
+        if n in merged or "order" in parse_migration(Path(directory) / n).allow:
             continue
         v = version(n)
         if v and int(v[1]) in taken:
@@ -925,7 +929,7 @@ def report(findings, notes, fmt):
         return json.dumps({"ok": not errors, "findings": [f._asdict() for f in findings], "notes": notes}, indent=2)
     summary = f"{errors} error{'s' * (errors != 1)}, {len(findings) - errors} warning{'s' * (len(findings) - errors != 1)}"
     if fmt == "markdown":
-        cell = lambda s: s.replace("|", "\\|").replace("\n", "<br>")
+        cell = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace("|", "\\|").replace("\n", "<br>")
         lines = [f"### migproof: {summary}", ""]
         if findings:
             lines += ["| | File | Problem |", "|---|---|---|"]
@@ -948,7 +952,8 @@ def main(argv=None):
         return p
 
     p = add("check", "run new migrations against hostile, production-sized data")
-    p.add_argument("new", nargs="+", type=Path, help="the new migration files, in order")
+    p.add_argument("new", nargs="*", type=Path, help="the new migration files, in order; with --against, their directory (default: --base)")
+    p.add_argument("--against", metavar="REF", help="check every migration that is not on this git ref yet, and their order")
     p.add_argument("--base", required=True, type=Path, help="existing migrations directory, or a pg_dump --schema-only file")
     p.add_argument("--stats", type=Path, help="output of `migproof stats`")
     p.add_argument("--rows", type=int, default=20_000, help="most rows per table (default: %(default)s)")
@@ -967,7 +972,7 @@ def main(argv=None):
     p.add_argument("--against", default="origin/main")
 
     args = parser.parse_args(argv)
-    notes = []
+    notes, clashes = [], []
     try:
         if args.command == "stats":
             print(json.dumps(collect_stats(args.url), indent=2))
@@ -978,12 +983,25 @@ def main(argv=None):
             for f in [*args.new, args.base]:
                 if not f.exists():
                     raise SystemExit(f"{f} does not exist")
+            if args.against:
+                directory = args.new[0] if args.new else args.base
+                if len(args.new) > 1 or not directory.is_dir():
+                    raise SystemExit("--against needs one migrations directory")
+                merged = merged_files(directory, args.against)
+                args.new = [f for f in migration_files(directory) if f.relative_to(directory).as_posix() not in merged]
+                if not args.new:
+                    print(report([], ["no new migrations"], args.format))
+                    return 0
+                clashes = order_problems(directory, args.against)
+            elif not args.new:
+                raise SystemExit("give the new migration files, or --against a git ref")
             new = {f.resolve() for f in args.new}
             base = [f for f in migration_files(args.base) if f.resolve() not in new]
             queries = split_sql(args.queries.read_text()) if args.queries else ()
             stats = json.loads(args.stats.read_text()) if args.stats else {}
             with server(args.image, args.server) as dsn:
                 findings, notes = check(dsn, base, args.new, stats, args.rows, args.max_block_ms, queries)
+            findings = clashes + findings
             if not stats:
                 notes.append("no --stats given, so times are for the test rows, not for production")
         else:
