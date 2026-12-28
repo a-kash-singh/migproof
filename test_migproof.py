@@ -21,10 +21,11 @@ CREATE TABLE plans (project bigint NOT NULL REFERENCES customers (id), id int, P
 CREATE TABLE tasks (id int, project bigint NOT NULL REFERENCES customers (id), plan_id int NOT NULL, PRIMARY KEY (project, id),
   FOREIGN KEY (project, plan_id) REFERENCES plans (project, id));
 CREATE TABLE visits (id int PRIMARY KEY, customer bigint NOT NULL, project bigint NOT NULL, plan_id int NOT NULL);
-CREATE TABLE regions (id bigint PRIMARY KEY);
+CREATE TABLE regions (id bigint PRIMARY KEY, doc jsonb NOT NULL DEFAULT '{}');
 CREATE TABLE settings (region bigint PRIMARY KEY, theme text);
 CREATE INDEX customers_city ON customers (city);
 CREATE UNIQUE INDEX customers_name ON customers (lower(name));
+CREATE VIEW owners AS SELECT count(*) FROM regions;
 CREATE FUNCTION add(a int, b int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN a > 0 THEN a + b ELSE b END; END;
 """
 QUERIES = "SELECT city, score FROM customers WHERE id = $1; SELECT id FROM customers WHERE city = $1;"
@@ -77,6 +78,10 @@ CASES = [
     ("breaks rows that were valid", SAFE + "ALTER TABLE lines DROP CONSTRAINT lines_invoice_id_fkey;\nUPDATE lines SET invoice_id = -invoice_id - 9;\n"
      "ALTER TABLE lines ADD FOREIGN KEY (invoice_id) REFERENCES invoices (id);", {"fails-on-data"}, ["violates foreign key"]),
     ("accepted orphans", "-- migproof: allow orphan-rows\n" + SAFE + "ALTER TABLE visits ADD FOREIGN KEY (customer) REFERENCES customers (id);", set(), []),
+    ("drops a view", "DROP VIEW owners;", {"dropped-view"}, ["public.owners"]),
+    ("replaces a view", "DROP VIEW owners;\nCREATE VIEW owners AS SELECT count(*) + 1 FROM regions;", set(), []),
+    ("JSON null in a required column", SAFE + "ALTER TABLE regions ADD keys int;\nUPDATE regions SET keys = (SELECT count(*) FROM jsonb_object_keys(doc));",
+     {"json-null"}, ["cannot call jsonb_object_keys on a scalar"]),
     ("deletes rows", "DELETE FROM lines WHERE pos IS NOT NULL;", {"data-loss"}, ["public.lines lost"]),
     ("lost index", SAFE + "DROP INDEX customers_city;", {"slower-query"}, ["public.customers"]),
     ("collation change disables an index", SAFE + "DROP INDEX customers_city;\nCREATE INDEX ON customers (city COLLATE \"C\");",
@@ -124,6 +129,13 @@ def test_layouts(tmp):
     (prisma / "20250701000000_c/migration.sql").write_text("SELECT 1; SELECT 2;")
     assert [mp.parse_migration(f).in_tx for f in mp.migration_files(prisma)] == [False, False, True]
     assert found[0].down == ["SELECT -2"] and found[0].in_tx and not found[1].in_tx
+    diesel = Path(tmp) / "diesel"
+    for name in ("2024-02-01-000000_a", "2024-02-02-000000_b"):
+        (diesel / name).mkdir(parents=True)
+        (diesel / name / "up.sql").write_text("SELECT 1;")
+        (diesel / name / "down.sql").write_text("SELECT -1;")
+    found = [mp.parse_migration(f) for f in mp.migration_files(diesel)]
+    assert [(m.name, m.down) for m in found] == [("2024-02-01-000000_a/up.sql", ["SELECT -1"]), ("2024-02-02-000000_b/up.sql", ["SELECT -1"])]
 
 
 def test_slow_empty_run_does_not_hide_a_lock():
@@ -147,6 +159,16 @@ def test_order(tmp):
     assert {f.file for f in mp.order_problems(d, "main")} == {"3_late.sql", "10_same.sql"}
     (d / "3_late.sql").write_text("-- migproof: allow order\nSELECT 1;")
     assert {f.file for f in mp.order_problems(d, "main")} == {"10_same.sql"}
+    e = Path(tmp) / "dated"
+    for n in ("2024-02-01-000000_a", "2024-02-03-000000_c"):
+        (e / n).mkdir(parents=True)
+        (e / n / "up.sql").write_text("SELECT 1;")
+    git("add", "."), git("commit", "-qm", "y")
+    for n in ("2024-02-02-000000_b", "2024-02-03-000000_same", "2024-02-04-000000_d"):
+        (e / n).mkdir()
+        (e / n / "up.sql").write_text("SELECT 1;")
+    assert {f.file: "already used" in f.message for f in mp.order_problems(e, "main")} == {
+        "2024-02-02-000000_b/up.sql": False, "2024-02-03-000000_same/up.sql": True}
 
 
 def test_action(dsn, tmp):
@@ -261,6 +283,26 @@ def test_generator_fills_strict_tables(dsn, tmp):
     assert not notes and min(seeded.values()) > 100, (seeded, notes)
 
 
+def test_generator_finds_parents_that_exist(dsn, tmp):
+    """Rules that drop different rows from each parent must not leave the child empty, and a table that stays empty is reported."""
+    base, new = Path(tmp) / "parents.sql", Path(tmp) / "touch.sql"
+    base.write_text("""
+    CREATE TABLE a (id uuid PRIMARY KEY, n int NOT NULL CHECK (n % 2 = 0));
+    CREATE TABLE b (id uuid PRIMARY KEY, n int NOT NULL CHECK (n % 2 = 1));
+    CREATE TABLE c (id uuid PRIMARY KEY, a uuid NOT NULL REFERENCES a, b uuid NOT NULL REFERENCES b);
+    CREATE TABLE d (c uuid NOT NULL UNIQUE REFERENCES c, a uuid NOT NULL REFERENCES a, b uuid NOT NULL REFERENCES b);
+    CREATE TABLE odd (id int NOT NULL CHECK (id = 5 AND id = 6));""")
+    new.write_text(SAFE + "ALTER TABLE odd ADD x int;\nUPDATE d SET a = a;")
+    with mp.Databases(dsn) as dbs:
+        name = dbs.create("parents")
+        mp.build_baseline(dsn, name, [base])
+        with mp.connect(dsn, name) as c:
+            seeded, _ = mp.seed(c, 1000, {})
+    assert min(n for t, n in seeded.items() if t != "public.odd") > 300, seeded
+    findings, _ = mp.check(dsn, [base], [new])
+    assert [f.code for f in findings] == ["untested"] and "public.odd," in findings[0].message and "public.d" not in findings[0].message, findings
+
+
 def test_live(dsn, tmp):
     """stats and drift read a live database without changing it."""
     base = Path(tmp) / "base.sql"
@@ -296,6 +338,7 @@ if __name__ == "__main__":
         test_stats_make_data_realistic(dsn, t)
         test_live(dsn, t)
         test_generator_fills_strict_tables(dsn, t)
+        test_generator_finds_parents_that_exist(dsn, t)
         test_action(dsn, t)
         test_leaves_nothing_behind(dsn)
         json.loads(mp.report([mp.Finding("error", "x", "f", "a|b\nc")], ["n"], "json"))

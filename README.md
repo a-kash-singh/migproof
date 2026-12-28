@@ -33,7 +33,9 @@ for a pull request comment, `--format json` is for other tools and coding agents
 | `rollback` | the down migration fails, or up then down leaves a different schema |
 | `breaks-query` | a query from `--queries` stops working, as it would for old code during a deploy |
 | `slower-query` | such a query no longer uses an index |
-| `rename`, `rewrite`, `no-lock-timeout` | warnings |
+| `json-null` | a warning: the migration fails if a row holds a JSON null, which NOT NULL does not prevent |
+| `untested` | a warning: no test rows could be made for a table, so problems with its rows do not show |
+| `rename`, `dropped-view`, `rewrite`, `no-lock-timeout` | warnings |
 
 Accept a finding on purpose with a comment in the migration: `-- migproof: allow data-loss`
 
@@ -75,7 +77,7 @@ The same check without GitHub: `migproof check --base migrations/ --against orig
 ## Input
 
 `--base` is a migrations directory or a `pg_dump --schema-only --no-owner --no-privileges` file. goose, dbmate,
-golang-migrate, Prisma and plain numbered `.sql` files are understood, with their down migrations.
+golang-migrate, Prisma, Diesel and plain numbered `.sql` files are understood, with their down migrations.
 
 Run it with [uv](https://docs.astral.sh/uv/): `uvx migproof check ...`, or install it with `pip install migproof`
 
@@ -87,6 +89,8 @@ your production version. Tested on PostgreSQL 15, 16 and 17.
 - `check` never connects to production. It creates databases named `migproof_<random>` and drops only those.
 - `stats` and `drift` use a read-only transaction. `stats` stores row counts, the share of NULLs and the number of
   distinct values per column. It never reads values.
+
+[BACKTEST.md](BACKTEST.md) shows it on 32 migrations of open source projects that had to be fixed: it finds the problem in 17.
 
 ## Limits
 

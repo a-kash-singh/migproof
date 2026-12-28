@@ -109,20 +109,20 @@ def split_sql(text):
 
 
 def parse_migration(path):
-    """Read one file, understanding goose, dbmate and *.up.sql / *.down.sql layouts."""
+    """Read one file, understanding goose, dbmate, *.up.sql / *.down.sql and */up.sql / */down.sql layouts."""
     path = Path(path)
     text = path.read_text()
     up, down = text, None
     marker = re.search(r"^--\s*(\+goose\s+Down|migrate:down)\b.*$", text, re.M | re.I)
     if marker:
         up, down = text[: marker.start()], text[marker.end():]
-    elif path.name.endswith(".up.sql"):
-        pair = path.with_name(path.name[: -len(".up.sql")] + ".down.sql")
+    elif path.name.endswith(".up.sql") or path.name == "up.sql":
+        pair = path.with_name(path.name[: -len("up.sql")] + "down.sql")
         down = pair.read_text() if pair.exists() else None
     no_tx = re.search(r"^--\s*(\+goose\s+NO\s+TRANSACTION|migrate:up\s.*transaction:false)", text, re.M | re.I)
     statements = split_sql(up)
     own_tx = any(re.match(r"\s*(BEGIN|START\s+TRANSACTION)\b", strip_comments(s), re.I) for s in statements)
-    name = path.parent.name + "/" + path.name if path.name == "migration.sql" else path.name
+    name = path.parent.name + "/" + path.name if path.name in ("migration.sql", "up.sql") else path.name
     allow = set(re.findall(r"^--\s*migproof:\s*allow\s+([\w-]+)", text, re.M))
     # Recent Prisma sends each statement on its own, which files that build an index concurrently rely on.
     if path.name == "migration.sql" and any(re.match(r"CREATE\s+(UNIQUE\s+)?INDEX\s+CONCURRENTLY\b", strip_comments(s), re.I) for s in statements):
@@ -140,7 +140,7 @@ def migration_files(path):
     path = Path(path)
     if path.is_file():
         return [path]
-    files = [p for p in path.rglob("*.sql") if not p.name.endswith(".down.sql")]
+    files = [p for p in path.rglob("*.sql") if not p.name.endswith(".down.sql") and p.name != "down.sql"]
     if not files:
         raise SystemExit(f"no .sql files in {path}")
 
@@ -413,8 +413,8 @@ def scalar(col, g, unique):
         "timestamp with time zone": f"timestamptz '2020-01-01 00:00:00.123456+00' + {g} * interval '1 minute'",
         "time without time zone": f"time '00:00' + ({g} % 1440) * interval '1 minute'",
         "interval": f"{g} * interval '1 second'",
-        "json": f"json_build_object('id', {g})",
-        "jsonb": f"jsonb_build_object('id', {g})",
+        # A NOT NULL column still takes a JSON null and an empty object.
+        **{t: f"CASE {g} % 11 WHEN 1 THEN 'null' WHEN 2 THEN '{{}}' ELSE {t}_build_object('id', {g}) END" for t in ("json", "jsonb")},
         "bytea": f"decode(md5({g}::text), 'hex')",
         "inet": f"inet '10.0.0.0' + ({g} % 16777216)",
         "cidr": f"(inet '10.0.0.0' + ({g} % 16777216))::cidr",
@@ -425,6 +425,29 @@ def scalar(col, g, unique):
         "bit varying": f"({g} % 2147483647)::int::bit(32)::bit varying({mod if mod > 0 else 32})",
     }
     return simple.get(base)
+
+
+def adopt(conn, child, parent, pairs):
+    """Point rows whose parent was not created at a parent that exists. Rows that can not move stay as they are."""
+    match = " AND ".join(f"p.{y} = c.{x}" for x, y in pairs)
+    filled = " AND ".join(f"c.{x} IS NOT NULL" for x, _ in pairs)
+    free = f"AND NOT EXISTS (SELECT 1 FROM {child} c WHERE {match})"
+    # Several rows may share a parent, unless a unique key forbids it.
+    for unused, turn in (("", "(r.n - 1) % (SELECT count(*) FROM p) + 1"), (free, "r.n")):
+        try:
+            with conn.transaction():
+                conn.execute(f"""
+                    WITH p AS MATERIALIZED (SELECT {', '.join(f'{y} AS k{i}' for i, (_, y) in enumerate(pairs))}, row_number() OVER () AS n
+                               FROM {parent} p WHERE {' AND '.join(f'{y} IS NOT NULL' for _, y in pairs)} {unused}),
+                         r AS MATERIALIZED (SELECT c.tableoid AS t, c.ctid AS id, row_number() OVER () AS n FROM {child} c
+                               WHERE {filled} AND NOT EXISTS (SELECT 1 FROM {parent} p WHERE {match}))
+                    UPDATE {child} c SET {', '.join(f'{x} = p.k{i}' for i, (x, _) in enumerate(pairs))}
+                    FROM r JOIN p ON p.n = {turn} WHERE c.tableoid = r.t AND c.ctid = r.id""")
+            return
+        except psycopg.errors.UniqueViolation:
+            continue
+        except psycopg.Error:
+            return
 
 
 def seed(conn, wanted, stats):
@@ -472,6 +495,12 @@ def seed(conn, wanted, stats):
                     reason = reason or str(e).splitlines()[0]
         if not conn.execute(f"SELECT count(*) FROM {t['name']}").fetchone()[0]:
             empty[t["name"]] = reason or "no generated row passes the CHECK constraints"
+    for _ in range(3):  # a new parent can change a value that other rows refer to
+        for t in tables.values():
+            for key, ref, refkey in t["fks"]:
+                if ref in tables:
+                    a, b = t["cols"], tables[ref]["cols"]
+                    adopt(conn, t["name"], tables[ref]["name"], [(quote(a[x]["name"]), quote(b[y]["name"])) for x, y in zip(key, refkey)])
     deleted = 1
     while deleted:  # a row whose parent was not created would be data the schema forbids
         deleted = 0
@@ -576,6 +605,12 @@ def schema_diff(want, got):
 
 
 # --------------------------------------------------------------------- running
+
+
+def views(conn):
+    return {name for name, in conn.execute(f"""SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('v', 'm') AND {USER_SCHEMAS}
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e')""")}
 
 
 def relations(conn):
@@ -717,6 +752,17 @@ def give_parents(conn, key):
     return f"SELECT count(*) {orphans}" if changed else None
 
 
+def no_json_nulls(conn):
+    """Replace every JSON null by an empty object."""
+    for t in catalog(conn).values():
+        for col in t["cols"].values():
+            if col["base"] in ("json", "jsonb") and not col["gen"]:
+                try:
+                    conn.execute(f"UPDATE {t['name']} SET {quote(col['name'])} = '{{}}' WHERE {quote(col['name'])}::text = 'null'")
+                except psycopg.Error:
+                    pass  # a CHECK constraint or trigger wants something else
+
+
 def data_summary(conn):
     """{table oid: (name, rows, {attnum: (column, type, non-null count, order-independent hash)})}."""
     out = {}
@@ -841,6 +887,11 @@ def lock_findings(migration, steps, empty_steps, seeded, stats, max_block_ms):
                                     f"{label}: {BLOCKS[mode]} blocked for {size}.{rewrite} Slowest: {short(slowest['sql'])}"))
         elif any(table in s["rewritten"] for s in steps):
             findings.append(Finding("warning", "rewrite", migration.name, f"{label} is rewritten; {BLOCKS[mode]} blocked for {size}"))
+    untested = sorted({t for s in steps for t in s["scanned"] | {t for t, _ in s["locks"]}
+                       if seeded.get(t) == 0 and stats.get(t, {}).get("rows") != 0})
+    if untested:
+        findings.append(Finding("warning", "untested", migration.name,
+                                f"no test rows could be made for {', '.join(untested)}, so problems with its rows and long locks do not show here"))
     exposed = sorted({t for s in steps for t, _ in s["locks"] if s["lock_timeout"] == "0"})
     if exposed:
         findings.append(Finding("warning", "no-lock-timeout", migration.name,
@@ -862,12 +913,17 @@ def check(dsn, base_files, new_files, stats=None, rows=20_000, max_block_ms=1000
             seeded, notes = seed(c, rows, stats)
         for m in migrations:
             with connect(dsn, empty) as c:
-                schema_before, tables_before = schema_of(c), relations(c)
+                schema_before, tables_before, views_before = schema_of(c), relations(c), views(c)
             down_db = dbs.create(f"down{len(dbs.names)}", template=empty) if m.down else None
             empty_steps, error = run_migration(dsn, empty, m)
             if error:
                 findings.append(Finding("error", "fails", m.name, f"fails even without data: {error[1]}\n  in: {short(error[0])}"))
                 break
+            with connect(dsn, empty) as c:
+                gone = sorted(views_before - views(c))
+            if gone:
+                findings.append(Finding("warning", "dropped-view", m.name, f"dropped: {listing(gone, 20)}. "
+                                        "Code that is still running and reads this fails until it is deployed again"))
             if m.down:
                 run_migration(dsn, down_db, m)
                 _, error = run_migration(dsn, down_db, m._replace(up=m.down))
@@ -888,7 +944,7 @@ def check(dsn, base_files, new_files, stats=None, rows=20_000, max_block_ms=1000
                     if diff:
                         findings.append(Finding("error", "rollback", m.name, "up then down does not restore the schema:\n  " + "\n  ".join(diff[:10])))
             # A copy to start again from, in case a new foreign key meets rows without a parent.
-            copy = dbs.create(f"copy{len(dbs.names)}", template=full) if re.search(r"REFERENCES|VALIDATE", " ".join(m.up), re.I) else None
+            copy = dbs.create(f"copy{len(dbs.names)}", template=full) if re.search(r"REFERENCES|VALIDATE|JSON", " ".join(m.up), re.I) else None
             repaired = set()
             while True:
                 with connect(dsn, full) as c:
@@ -898,6 +954,14 @@ def check(dsn, base_files, new_files, stats=None, rows=20_000, max_block_ms=1000
                 steps, error = run_migration(dsn, full, m)
                 if not error or not copy:
                     break
+                if re.search(r"json.* scalar|(path in|from|on a|of a) scalar", error[1]) and "json" not in repaired:
+                    with connect(dsn, copy) as c:
+                        no_json_nulls(c)
+                    repaired.add("json")
+                    findings.append(Finding("warning", "json-null", m.name,
+                                            f"fails if a row holds a JSON null, which NOT NULL does not prevent: {error[1]}\n  in: {short(error[0])}"))
+                    full = dbs.create(f"full{len(dbs.names)}", template=copy)
+                    continue
                 with connect(dsn, empty) as c:
                     key = added_foreign_key(c, tables_before, error[2])
                 if not key or str(key) in repaired:
@@ -975,14 +1039,15 @@ def order_problems(directory, base_ref):
     merged = merged_files(directory, base_ref)
     names = [p.relative_to(directory).as_posix() for p in migration_files(directory)]
     problems, last = [], max((i for i, n in enumerate(names) if n in merged), default=-1)
-    version = lambda n: re.match(r"[A-Za-z]?(\d+)", n)
-    taken = {int(v[1]): n for n in merged if (v := version(n)) and not n.endswith(".down.sql")}
+    version = lambda n: re.match(r"[A-Za-z]?(\d{4}-\d\d-\d\d(?:-\d+)*|\d+)", n)  # 0042_x, V7__x, 2024-02-01-000000_x
+    number = lambda v: int(v[1].replace("-", ""))
+    taken = {number(v): n for n in merged if (v := version(n)) and not n.endswith("down.sql")}
     for i, n in enumerate(names):
         if n in merged or "order" in parse_migration(Path(directory) / n).allow:
             continue
         v = version(n)
-        if v and int(v[1]) in taken:
-            problems.append(Finding("error", "order", n, f"version {v[1]} is already used on {base_ref} by {taken[int(v[1])]}"))
+        if v and number(v) in taken:
+            problems.append(Finding("error", "order", n, f"version {v[1]} is already used on {base_ref} by {taken[number(v)]}"))
         elif i < last:
             problems.append(Finding("error", "order", n, f"sorts before {names[last]}, which is already on {base_ref}: "
                                     "databases that ran that one may skip or reject this one"))
