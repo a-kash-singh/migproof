@@ -1,6 +1,6 @@
 [project]
 name = "migproof"
-version = "1.0.2"
+version = "1.1.0"
 description = "Run a PostgreSQL migration against hostile, production-sized data before you merge it"
 readme = "README.md"
 requires-python = ">=3.10"
