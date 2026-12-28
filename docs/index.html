@@ -5,55 +5,19 @@
 <title>migproof demo</title>
 <meta name="viewport" content="width=device-width">
 <meta name="description" content="Run a PostgreSQL migration against hostile, production-sized data before you merge it. Six examples with real output.">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%231240e0'/><path d='M4 8l3 3 5-6' fill='none' stroke='white' stroke-width='2'/></svg>">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=JetBrains+Mono&family=Space+Grotesk:wght@600&display=swap">
-<style>
-:root{color-scheme:light dark;--bg:light-dark(#fff,#0a0d18);--ink:light-dark(#0b1020,#eceffa);--soft:light-dark(#4a5270,#a9b2d0);
---zone:light-dark(#eef2ff,#141a30);--line:light-dark(#c9d3f7,#2c3659);--blue:#1240e0;--link:light-dark(#1240e0,#9db4ff);
---bad:light-dark(#b8141f,#ff8f8f);--warn:light-dark(#865200,#f2bd62);--good:light-dark(#0b6b3a,#6fd8a0)}
-*{box-sizing:border-box;min-width:0}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
-h1,h2,h3,.big{font-family:"Space Grotesk",system-ui,sans-serif;font-weight:600;line-height:1.08;margin:0;text-wrap:balance}
-h1{font-size:clamp(32px,4.6vw,52px);max-width:19ch}h2{font-size:clamp(24px,3vw,34px)}h3{font-size:19px}
-p{margin:0;max-width:68ch}a{color:var(--link)}
-pre,code{font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;font-size:14px}pre{margin:0;overflow-x:auto;line-height:1.6}code{overflow-wrap:anywhere}
-.band{padding:clamp(28px,4vw,60px) max(5vw,16px)}.in{max-width:1240px;margin:auto;display:grid;gap:24px}
-.top{background:var(--blue);color:#fff}.top a{color:#fff}.top .in{gap:20px}
-nav{display:flex;flex-wrap:wrap;gap:4px 24px;align-items:center}nav b{font:600 20px "Space Grotesk",sans-serif;margin-right:auto}nav a{padding:10px 0}
-.top p{font-size:18px}
-.zone{background:var(--zone)}
-button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;min-height:44px;text-align:left}
-:focus-visible{outline:3px solid light-dark(#0b1020,#fff);outline-offset:2px}
-#pick{display:flex;flex-wrap:wrap;gap:8px}#pick button{padding:8px 16px;border:1px solid var(--line);background:var(--bg);border-radius:4px}
-#pick button[aria-pressed=true]{background:var(--blue);border-color:var(--blue);color:#fff}
-.demo{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);border:1px solid var(--line);border-radius:6px;background:var(--bg);overflow:hidden}
-.side{padding:24px;display:grid;gap:18px;align-content:start}.side+.side{border-left:1px solid var(--line)}
-#mode{display:flex;border-bottom:1px solid var(--line);gap:24px}#mode button{padding:8px 0;color:var(--soft);border-bottom:3px solid transparent}
-#mode button[aria-pressed=true]{color:var(--ink);border-color:var(--link);font-weight:600}
-#sql{min-height:180px}
-.runs{display:grid;grid-template-columns:1fr 1fr;gap:16px}.runs p{color:var(--soft);font-size:15px}.big{font-size:clamp(24px,3vw,38px);margin-top:4px}
-.good{color:var(--good)}.bad{color:var(--bad)}.warn{color:var(--warn)}
-#found{display:grid;gap:16px}#found:empty{display:none}#found div{border-top:1px solid var(--line);padding-top:14px}#found b{font-weight:600}
-#found pre{margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;color:var(--soft)}
-.cols{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px 40px}.cols p{color:var(--soft);margin-top:6px}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:32px 48px}.two>div{display:grid;gap:14px;align-content:start}
-.box{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:16px}
-.note{color:var(--soft);font-size:15px}ul{margin:0;padding-left:20px;display:grid;gap:8px;max-width:75ch}
-summary{cursor:pointer;min-height:44px;padding:10px 0}
-@media(max-width:820px){.demo,.two{grid-template-columns:minmax(0,1fr)}.side+.side{border-left:0;border-top:1px solid var(--line)}.cols{grid-template-columns:1fr 1fr}.side{padding:18px 16px}#sql{min-height:0}}
-@media(max-width:520px){.cols{grid-template-columns:1fr}.runs{gap:12px}}
-</style>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%232F4BD6'/><path d='M4 8l3 3 5-6' fill='none' stroke='white' stroke-width='2'/></svg>">
+<link rel="stylesheet" href="https://a-kash-singh.github.io/theme.css">
+<script src="https://a-kash-singh.github.io/theme.js"></script>
 </head>
 <body>
-<header class="band top"><div class="in">
-<nav><b>migproof</b><a href="#use">Use it</a><a href="https://github.com/a-kash-singh/migproof">GitHub</a></nav>
-<h1>Your migration passed CI. CI has no rows.</h1>
-<p>migproof fills a throwaway PostgreSQL database with the worst data your schema allows, runs the migration, and tells you what would break in production.</p>
-</div></header>
-
-<main>
-<section class="band zone" aria-label="Examples"><div class="in">
+<header class="bar"><nav aria-label="Main"><a class="brand" href="https://a-kash-singh.github.io/">akash-singh<span>.prod / migproof</span></a><a href="#use">use it</a><a href="https://github.com/a-kash-singh/migproof">github</a></nav></header>
+<main class="wrap">
+<section class="hero">
+<div class="pills"><a class="pill live" href="https://pypi.org/project/migproof/">on PyPI</a><span class="pill">open source</span></div>
+<h1>Your migration passed CI. <em>CI has no rows.</em></h1>
+<p class="lede">migproof fills a throwaway PostgreSQL database with the worst data your schema allows, runs the migration, and tells you what would break in production.</p>
+</section>
+<section aria-label="Examples">
 <div id="pick" role="group" aria-label="Pick a migration"></div>
 <div class="demo">
 <div class="side">
@@ -72,9 +36,9 @@ summary{cursor:pointer;min-height:44px;padding:10px 0}
 <noscript><p>The examples need JavaScript. The README on GitHub describes every check.</p></noscript>
 <p class="note">Recorded output of real runs on PostgreSQL 17, not a live database. The production row counts are examples: 14.3 million invoices, 200,000 visits and 50,000 customers. Lock times are estimates scaled from up to 20,000 test rows.</p>
 <details><summary>The schema and app query behind these examples</summary><pre class="box" id="schema"></pre></details>
-</div></section>
+</section>
 
-<section class="band"><div class="in">
+<section>
 <h2>What it looks for</h2>
 <div class="cols">
 <div><h3>Long locks</h3><p>Which tables are blocked for reads or writes, and for how long at your row counts.</p></div>
@@ -83,9 +47,9 @@ summary{cursor:pointer;min-height:44px;padding:10px 0}
 <div><h3>Broken rollbacks</h3><p>Down migrations that fail or leave something behind.</p></div>
 <div><h3>Broken queries</h3><p>Queries of the running app that stop working or no longer use an index.</p></div>
 <div><h3>Clashes and drift</h3><p>Two branches with the same version number, and production changes made by hand.</p></div>
-</div></div></section>
+</div></section>
 
-<section class="band zone"><div class="in two">
+<section><div class="two">
 <div><h2>It catches a real one</h2>
 <p>Bytebase merged a migration that added a foreign key on a column before renaming the column to that name. It was fixed in <a href="https://github.com/bytebase/bytebase/pull/19635">a second pull request</a> about 4.5 hours later.</p>
 <p>Run on the first version, migproof stops with an error. On the fixed version it passes, with warnings.</p></div>
@@ -94,7 +58,7 @@ column "project" referenced in foreign
 key constraint does not exist</pre></div>
 </div></section>
 
-<section class="band" id="use"><div class="in">
+<section id="use">
 <h2>Use it</h2>
 <div class="two">
 <div><h3>On your machine</h3><p>Needs Docker and <a href="https://docs.astral.sh/uv/">uv</a>.</p>
@@ -116,18 +80,18 @@ jobs:
       - uses: a-kash-singh/migproof@v1
         with:
           migrations: migrations</pre></div>
-</div></div></section>
+</div></section>
 
-<section class="band zone"><div class="in">
+<section>
 <h2>What it cannot tell you</h2>
-<ul>
+<ul class="list">
 <li>Lock times are estimates. Your hardware, row width and traffic will differ.</li>
 <li>A data failure means your schema allows such rows, not that you have them.</li>
 <li>It supports PostgreSQL only. Alembic and Rails migrations must be exported to SQL first.</li>
 </ul>
-<p><a href="https://github.com/a-kash-singh/migproof">Source and documentation on GitHub</a>, MIT license.</p>
-</div></section>
+</section>
 </main>
+<footer class="foot"><span>migproof is open source, MIT license.</span><a href="https://github.com/a-kash-singh/migproof">Source and documentation</a><a href="https://a-kash-singh.github.io/#projects">More tools by Akash Singh</a></footer>
 <script src="results.js"></script>
 <script>{
 const $ = id => document.getElementById(id);
